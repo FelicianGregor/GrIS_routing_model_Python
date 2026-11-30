@@ -141,7 +141,11 @@ JD = metdata[:, 0]        # julian days
 temp = metdata[:, 1]      # average temperature data (degC)
 precip = metdata[:, 2]    # daily total precipitation data (mm)
 
+#--- MAR melting data -------------------------------------------------------
+melt_flat = np.load(file="input_data/MAR_surface_melt_mmWE_day_DOY_130_228_2009.npy")
+
 # ice surface elevation data (m)
+# I assume from the values, and the plots ylabs that this is in UTM 22N, which is EPSG:32622, grid spacing is 500m
 dem, X, Y, _ = rasterread('input_data/SP_DEM_LEV.asc')   # reads DEM ascii
 DEM = dem.ravel(order='F')                    # matrix -> vector (column-major!)
 surface_nans = np.isnan(DEM)
@@ -422,6 +426,8 @@ for i in range(1, len(temp) + 1):
     # creates an xyz file of E, N and melt for each day, before this, the melt was only a list/vector, but the routing algorithm needs spatial information
     melt_xyz[:, 0] = eastings
     melt_xyz[:, 1] = northings
+    melt_flat[:,i-1] = daily_melt # use i-1 to align different indexing between MATLAB and python (the latter using 0 based indexing)
+
     melt_xyz[:, 2] = daily_melt
 
     # converts xyz melt values into grid format
