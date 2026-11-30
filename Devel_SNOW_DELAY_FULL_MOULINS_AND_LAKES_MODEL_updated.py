@@ -160,6 +160,17 @@ for loop in range(len(DEM)):   # replace nans in DEM with zeros
         surf_elev[loop] = DEM[loop]
 
 # **************************************************************************
+# settings for the model
+
+#melt_source = "MAR"
+melt_source = "PDD"
+
+# snow delay for the MAR melt input (only used if melt_source = "MAR")
+#MAR_snow_delay = "YES"
+MAR_snow_delay = "NO"
+
+
+# **************************************************************************
 
 # --- MATLAB lines 77-116 --------------------------------------------------
 # adjusts initial snowpack across the catchment with accumulation gradient
@@ -234,6 +245,9 @@ northings = Y.ravel(order='F')
 # assigns 1s to areas outside the ice surface boundary
 ice_limits = np.isnan(DEM)
 
+# MAR melt: NaN outside the ice surface boundary set to 0 (as the PDD part gives 0 melt there)
+melt_flat[ice_limits, :] = 0
+
 # no melting across the catchment until after day 1 calculation
 melt_start = 0
 
@@ -278,6 +292,18 @@ tot_tot_melt = np.zeros(size_days)
 # MATLAB grows melt_xyz implicitly on first assignment; pre-allocated here
 melt_xyz = np.zeros((SIZ, 3))
 
+# MAR snow delay: snow data ---------------------------------------------------
+if melt_source == "MAR" and MAR_snow_delay == "YES":
+    # TO BE ADDED: snowpack per cell and day in mm w.e. (SIZ x size_days), flattened with order='F', 0 on ice_limits.
+    # Same meaning as snow_total in the PDD part: winter snowpack plus new snow, NOT reduced by melt
+    # (the model decides itself when the snow is gone, via cumu_melt > snow_total).
+    snow_total_MAR = None
+    if snow_total_MAR is None:
+        raise NotImplementedError("MAR_snow_delay = YES needs snow data: set snow_total_MAR (SIZ x size_days, mm w.e.)")
+    snow_total[:, :] = snow_total_MAR
+    # Pmax applied to the snowpack at the beginning of the melt season (as in the PDD part)
+    pmax_snow_depth = snow_total[:, 0] * pmax
+
 # **************************************************************************
 
 # model begins calculating melt, crevasse depths and lake filling/drainage
@@ -288,146 +314,255 @@ for i in range(1, len(temp) + 1):
     # print the day we are at
     print('calculating melt, fracture depth and lake filling/drainage for day ' + str(i))
 
-    # loops through each DEM cell
-    for j in range(len(surf_elev)):
+    # melt input for this day
+    if melt_source == "PDD":
 
-        # ******************************************************************
+        # loops through each DEM cell
+        for j in range(len(surf_elev)):
+            
+            # ******************************************************************
 
-        # Degree-day melt model component   (MATLAB lines 199-234)
+            # Degree-day melt model component   (MATLAB lines 199-234)
 
-        # adjusts temperature for changing elevation using lapse rate
-        # (if surf_elev == met_elev, lapse_elev keeps its previous value, as in MATLAB;
-        #  it is not used in that case)
-        if surf_elev[j] < met_elev:
-            lapse_elev[j] = (met_elev - surf_elev[j]) * temp_lapse
-        elif surf_elev[j] > met_elev:
-            lapse_elev[j] = (surf_elev[j] - met_elev) * temp_lapse
+            # adjusts temperature for changing elevation using lapse rate
+            # (if surf_elev == met_elev, lapse_elev keeps its previous value, as in MATLAB;
+            #  it is not used in that case)
+            if surf_elev[j] < met_elev:
+                lapse_elev[j] = (met_elev - surf_elev[j]) * temp_lapse
+            elif surf_elev[j] > met_elev:
+                lapse_elev[j] = (surf_elev[j] - met_elev) * temp_lapse
 
-        if surf_elev[j] == met_elev:
-            temp_elev[j] = temp[i-1]
-        elif surf_elev[j] < met_elev:
-            temp_elev[j] = temp[i-1] + lapse_elev[j]
-        elif surf_elev[j] > met_elev:
-            temp_elev[j] = temp[i-1] - lapse_elev[j]
+            if surf_elev[j] == met_elev:
+                temp_elev[j] = temp[i-1]
+            elif surf_elev[j] < met_elev:
+                temp_elev[j] = temp[i-1] + lapse_elev[j]
+            elif surf_elev[j] > met_elev:
+                temp_elev[j] = temp[i-1] - lapse_elev[j]
 
-        # sets daily average temperatures to zero when below 0degC
-        # (if temp_elev is NaN neither branch fires and pos_temp keeps the
-        #  previous day's value -- identical in MATLAB and Python)
-        if temp_elev[j] >= 0:
-            pos_temp[j] = temp_elev[j]
-        elif temp_elev[j] < 0:
-            pos_temp[j] = 0
+            # sets daily average temperatures to zero when below 0degC
+            # (if temp_elev is NaN neither branch fires and pos_temp keeps the
+         #  previous day's value -- identical in MATLAB and Python)
+            if temp_elev[j] >= 0:
+                pos_temp[j] = temp_elev[j]
+            elif temp_elev[j] < 0:
+                pos_temp[j] = 0
 
-        if ice_limits[j] == 1:
-            pos_temp[j] = 0
+            if ice_limits[j] == 1:
+                pos_temp[j] = 0
 
-        # determines whether precipitation is falling as snow or is rain and neglected (when above 1degC)
-        if temp_elev[j] <= 1:
-            snow[j] = precip[i-1] * P_s    # converts snow in mm to mm w.e.
-            precip_snow[j] = snow[j]
-        else:
-            snow[j] = 0
-            precip_snow[j] = snow[j]
-
-        # adds fallen snow to initial snowpack
-        if i == 1:
-            snow_total[j, i-1] = snow_depth[j] + precip_snow[j]
-        else:
-            snow_total[j, i-1] = snow_total[j, i-2] + precip_snow[j]
-
-        # also need to add time delay dependent on distance "upstream" -
-        # i.e. link with ice surface elevation... BUT since percolation is a
-        # much slower process than flow through the basal saturated layer,
-        # and thus makes up a much larger proportion of delayed flow,
-        # perhaps can avoid this??
-
-        # adjusts percolation time through snow of varying thickness   (MATLAB lines 249-268)
-        # !!! MATLAB-SPECIFIC: `snow_total(j)` is LINEAR indexing into the
-        # SIZ x size_days matrix. Because j <= SIZ it always reads
-        # snow_total(j,1), i.e. the DAY-1 snowpack, on every day.
-        # Reproduced literally with lin(); this equals snow_total[j, 0].
-        if lin(snow_total, j) < 300:   # depth in mm w.e.
-            perc_lapse[j] = (300 - lin(snow_total, j)) * perc_grad
-        elif lin(snow_total, j) > 300:
-            perc_lapse[j] = (lin(snow_total, j) - 300) * perc_grad
-
-        if lin(snow_total, j) == 300:
-            melt_delay[j] = percolation_time
-        elif lin(snow_total, j) < 300:
-            melt_delay[j] = matlab_round(percolation_time - perc_lapse[j])
-        elif lin(snow_total, j) > 300:
-            melt_delay[j] = matlab_round(percolation_time + perc_lapse[j])
-
-        if melt_delay[j] <= 0:
-            melt_delay[j] = 0
-        else:
-            melt_delay[j] = matlab_round(melt_delay[j])
-
-        # calculates daily melt total, refreezing and meltwater transit delay in snowpack
-        # (MATLAB lines 272-329)
-        if i == 1: #this is the first day
-            if snow_total[j, i-1] == 0: # if the snow cover on first day is zero, then degree day factor of ice is used, not for snow
-                cumu_melt[j, i-1] = melt_start + (pos_temp[j] * DDF_i)        # apply DDF for ice when no snow cover, and calculate the total melt for the snowpack by adding the initial wetness of the snow (meltwater) to the DDF for ice times Temperature
-                pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # start to fill up pmax space in snowpack with melt
-                delay_timer[j, i-1] = 0                                        # no delay in meltwater transit time when cell has no snow cover --> so over ice no delay
-                daily_melt[j] = cumu_melt[j, i-1]
-                daily_melt_inc[j] = daily_melt[j]                              # daily melt including that lost as superimposed ice/refreezing and in the meltwater routing delay
-                daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+            # determines whether precipitation is falling as snow or is rain and neglected (when above 1degC)
+            if temp_elev[j] <= 1:
+                snow[j] = precip[i-1] * P_s    # converts snow in mm to mm w.e.
+                precip_snow[j] = snow[j]
             else:
-                cumu_melt[j, i-1] = melt_start + (pos_temp[j] * DDF_s)        # apply DDF for snow when snowpack not depleted
-                pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # start to fill up pmax space in snowpack with melt
-                delay_timer[j, i-1] = melt_delay[j]                            # initial delay time
-                daily_melt[j] = 0                                              # set daily melt to zero when meltwater is delayed in a snow-covered cell to account for slower transit time
-                daily_melt_inc[j] = cumu_melt[j, i-1]
-                daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1]                # daily melt stored over full 99 days for later use in control simulation
-        elif i <= (melt_delay[j] + 1):   # no melt passed on in snow-covered cells for the first 'x' days of the run goverened by delay length
-            if cumu_melt[j, i-2] > snow_total[j, i-1]:
-                cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_i)
-                pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
-                delay_timer[j, i-1] = 0                                        # no longer a delay as snow has been melted
-                daily_melt[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
-                daily_melt_inc[j] = daily_melt[j]
-                daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+                snow[j] = 0
+                precip_snow[j] = snow[j]
+
+            # adds fallen snow to initial snowpack
+            if i == 1:
+                snow_total[j, i-1] = snow_depth[j] + precip_snow[j]
             else:
-                cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_s)
-                pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
-                delay_timer[j, i-1] = melt_delay[j]
-                daily_melt[j] = 0
-                daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
-                daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
-        else:
-            if cumu_melt[j, i-2] > snow_total[j, i-1]:
-                cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_i)
-                pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
-                delay_timer[j, i-1] = 0                                        # no longer a delay as snow has been melted
-                daily_melt[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
-                daily_melt_inc[j] = daily_melt[j]
-                daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+                snow_total[j, i-1] = snow_total[j, i-2] + precip_snow[j]
+
+            # also need to add time delay dependent on distance "upstream" -
+            # i.e. link with ice surface elevation... BUT since percolation is a
+            # much slower process than flow through the basal saturated layer,
+            # and thus makes up a much larger proportion of delayed flow,
+            # perhaps can avoid this??
+
+            # adjusts percolation time through snow of varying thickness   (MATLAB lines 249-268)
+            # !!! MATLAB-SPECIFIC: `snow_total(j)` is LINEAR indexing into the
+            # SIZ x size_days matrix. Because j <= SIZ it always reads
+            # snow_total(j,1), i.e. the DAY-1 snowpack, on every day.
+            # Reproduced literally with lin(); this equals snow_total[j, 0].
+            if lin(snow_total, j) < 300:   # depth in mm w.e.
+                perc_lapse[j] = (300 - lin(snow_total, j)) * perc_grad
+            elif lin(snow_total, j) > 300:
+                perc_lapse[j] = (lin(snow_total, j) - 300) * perc_grad
+
+            if lin(snow_total, j) == 300:
+                melt_delay[j] = percolation_time
+            elif lin(snow_total, j) < 300:
+                melt_delay[j] = matlab_round(percolation_time - perc_lapse[j])
+            elif lin(snow_total, j) > 300:
+                melt_delay[j] = matlab_round(percolation_time + perc_lapse[j])
+
+            if melt_delay[j] <= 0:
+                melt_delay[j] = 0
             else:
-                if pmax_filling[j, i-2] <= 0:
-                    cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_s)
+                melt_delay[j] = matlab_round(melt_delay[j])
+
+            # calculates daily melt total, refreezing and meltwater transit delay in snowpack
+            # (MATLAB lines 272-329)
+            if i == 1: #this is the first day
+                if snow_total[j, i-1] == 0: # if the snow cover on first day is zero, then degree day factor of ice is used, not for snow
+                    cumu_melt[j, i-1] = melt_start + (pos_temp[j] * DDF_i)        # apply DDF for ice when no snow cover, and calculate the total melt for the snowpack by adding the initial wetness of the snow (meltwater) to the DDF for ice times Temperature
+                    pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # start to fill up pmax space in snowpack with melt
+                    delay_timer[j, i-1] = 0                                        # no delay in meltwater transit time when cell has no snow cover --> so over ice no delay
+                    daily_melt[j] = cumu_melt[j, i-1]
+                    daily_melt_inc[j] = daily_melt[j]                              # daily melt including that lost as superimposed ice/refreezing and in the meltwater routing delay
+                    daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+                else:
+                    cumu_melt[j, i-1] = melt_start + (pos_temp[j] * DDF_s)        # apply DDF for snow when snowpack not depleted
+                    pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # start to fill up pmax space in snowpack with melt
+                    delay_timer[j, i-1] = melt_delay[j]                            # initial delay time
+                    daily_melt[j] = 0                                              # set daily melt to zero when meltwater is delayed in a snow-covered cell to account for slower transit time
+                    daily_melt_inc[j] = cumu_melt[j, i-1]
+                    daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1]                # daily melt stored over full 99 days for later use in control simulation
+            elif i <= (melt_delay[j] + 1):   # no melt passed on in snow-covered cells for the first 'x' days of the run goverened by delay length
+                if cumu_melt[j, i-2] > snow_total[j, i-1]:
+                    cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_i)
                     pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
-                    delay_timer[j, i-1] = melt_delay[j]
-                    # MATLAB: cumu_melt(j,i-delay_timer(j,i)) - cumu_melt(j,(i-delay_timer(j,i)-1))
-                    # 1-based column (i - d) -> 0-based (i - d - 1); safe because i > d + 1 here
-                    d_t = int(delay_timer[j, i-1])
-                    daily_melt[j] = cumu_melt[j, (i - d_t) - 1] - cumu_melt[j, (i - d_t - 1) - 1]
-                    daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
-                    daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
+                    delay_timer[j, i-1] = 0                                        # no longer a delay as snow has been melted
+                    daily_melt[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                    daily_melt_inc[j] = daily_melt[j]
+                    daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
                 else:
                     cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_s)
-                    pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]
+                    pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
                     delay_timer[j, i-1] = melt_delay[j]
                     daily_melt[j] = 0
                     daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
                     daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
+            else:
+                if cumu_melt[j, i-2] > snow_total[j, i-1]:
+                    cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_i)
+                    pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
+                    delay_timer[j, i-1] = 0                                        # no longer a delay as snow has been melted
+                    daily_melt[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                    daily_melt_inc[j] = daily_melt[j]
+                    daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+                else:
+                    if pmax_filling[j, i-2] <= 0:
+                        cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_s)
+                        pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
+                        delay_timer[j, i-1] = melt_delay[j]
+                        # MATLAB: cumu_melt(j,i-delay_timer(j,i)) - cumu_melt(j,(i-delay_timer(j,i)-1))
+                        # 1-based column (i - d) -> 0-based (i - d - 1); safe because i > d + 1 here
+                        d_t = int(delay_timer[j, i-1])
+                        daily_melt[j] = cumu_melt[j, (i - d_t) - 1] - cumu_melt[j, (i - d_t - 1) - 1]
+                        daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                        daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
+                    else:
+                        cumu_melt[j, i-1] = cumu_melt[j, i-2] + (pos_temp[j] * DDF_s)
+                        pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]
+                        delay_timer[j, i-1] = melt_delay[j]
+                        daily_melt[j] = 0
+                        daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                        daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
+
+    elif melt_source == "MAR":
+
+        # MAR melt for this day: whole vector at once (use i-1 to align different indexing between MATLAB and python (the latter using 0 based indexing))
+        mar_melt = melt_flat[:, i-1].copy()
+
+        if MAR_snow_delay == "NO":
+            # no snow delay and no refreezing: all MAR melt is passed on the same day
+            daily_melt = mar_melt
+            daily_melt_inc = mar_melt.copy()
+
+        elif MAR_snow_delay == "YES":
+            # snow delay and refreezing (pmax) as in the PDD part, with the MAR melt instead of
+            # pos_temp*DDF_i / pos_temp*DDF_s (snow_total and pmax_snow_depth are set from the snow data before the day loop)
+
+            # loops through each DEM cell
+            for j in range(len(surf_elev)):
+
+                # adjusts percolation time through snow of varying thickness   (MATLAB lines 249-268)
+                # !!! MATLAB-SPECIFIC: `snow_total(j)` is LINEAR indexing into the
+                # SIZ x size_days matrix. Because j <= SIZ it always reads
+                # snow_total(j,1), i.e. the DAY-1 snowpack, on every day.
+                # Reproduced literally with lin(); this equals snow_total[j, 0].
+                if lin(snow_total, j) < 300:   # depth in mm w.e.
+                    perc_lapse[j] = (300 - lin(snow_total, j)) * perc_grad
+                elif lin(snow_total, j) > 300:
+                    perc_lapse[j] = (lin(snow_total, j) - 300) * perc_grad
+
+                if lin(snow_total, j) == 300:
+                    melt_delay[j] = percolation_time
+                elif lin(snow_total, j) < 300:
+                    melt_delay[j] = matlab_round(percolation_time - perc_lapse[j])
+                elif lin(snow_total, j) > 300:
+                    melt_delay[j] = matlab_round(percolation_time + perc_lapse[j])
+
+                if melt_delay[j] <= 0:
+                    melt_delay[j] = 0
+                else:
+                    melt_delay[j] = matlab_round(melt_delay[j])
+
+                # calculates daily melt total, refreezing and meltwater transit delay in snowpack
+                # (MATLAB lines 272-329)
+                if i == 1: #this is the first day
+                    if snow_total[j, i-1] == 0: # if the snow cover on first day is zero, the melt is passed on without delay
+                        cumu_melt[j, i-1] = melt_start + mar_melt[j]
+                        pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # start to fill up pmax space in snowpack with melt
+                        delay_timer[j, i-1] = 0                                        # no delay in meltwater transit time when cell has no snow cover --> so over ice no delay
+                        daily_melt[j] = cumu_melt[j, i-1]
+                        daily_melt_inc[j] = daily_melt[j]                              # daily melt including that lost as superimposed ice/refreezing and in the meltwater routing delay
+                        daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+                    else:
+                        cumu_melt[j, i-1] = melt_start + mar_melt[j]
+                        pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # start to fill up pmax space in snowpack with melt
+                        delay_timer[j, i-1] = melt_delay[j]                            # initial delay time
+                        daily_melt[j] = 0                                              # set daily melt to zero when meltwater is delayed in a snow-covered cell to account for slower transit time
+                        daily_melt_inc[j] = cumu_melt[j, i-1]
+                        daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1]                # daily melt stored over full 99 days for later use in control simulation
+                elif i <= (melt_delay[j] + 1):   # no melt passed on in snow-covered cells for the first 'x' days of the run goverened by delay length
+                    if cumu_melt[j, i-2] > snow_total[j, i-1]:
+                        cumu_melt[j, i-1] = cumu_melt[j, i-2] + mar_melt[j]
+                        pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
+                        delay_timer[j, i-1] = 0                                        # no longer a delay as snow has been melted
+                        daily_melt[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                        daily_melt_inc[j] = daily_melt[j]
+                        daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+                    else:
+                        cumu_melt[j, i-1] = cumu_melt[j, i-2] + mar_melt[j]
+                        pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
+                        delay_timer[j, i-1] = melt_delay[j]
+                        daily_melt[j] = 0
+                        daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                        daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
+                else:
+                    if cumu_melt[j, i-2] > snow_total[j, i-1]:
+                        cumu_melt[j, i-1] = cumu_melt[j, i-2] + mar_melt[j]
+                        pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
+                        delay_timer[j, i-1] = 0                                        # no longer a delay as snow has been melted
+                        daily_melt[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                        daily_melt_inc[j] = daily_melt[j]
+                        daily_melt_inc_days[j, i-1] = daily_melt[j]                    # daily melt stored over full 99 days for later use in control simulation
+                    else:
+                        if pmax_filling[j, i-2] <= 0:
+                            cumu_melt[j, i-1] = cumu_melt[j, i-2] + mar_melt[j]
+                            pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]  # fill up pmax space in snowpack with melt
+                            delay_timer[j, i-1] = melt_delay[j]
+                            # MATLAB: cumu_melt(j,i-delay_timer(j,i)) - cumu_melt(j,(i-delay_timer(j,i)-1))
+                            # 1-based column (i - d) -> 0-based (i - d - 1); safe because i > d + 1 here
+                            d_t = int(delay_timer[j, i-1])
+                            daily_melt[j] = cumu_melt[j, (i - d_t) - 1] - cumu_melt[j, (i - d_t - 1) - 1]
+                            daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                            daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
+                        else:
+                            cumu_melt[j, i-1] = cumu_melt[j, i-2] + mar_melt[j]
+                            pmax_filling[j, i-1] = pmax_snow_depth[j] - cumu_melt[j, i-1]
+                            delay_timer[j, i-1] = melt_delay[j]
+                            daily_melt[j] = 0
+                            daily_melt_inc[j] = cumu_melt[j, i-1] - cumu_melt[j, i-2]
+                            daily_melt_inc_days[j, i-1] = cumu_melt[j, i-1] - cumu_melt[j, i-2]  # daily melt stored over full 99 days for later use in control simulation
+
+        else:
+            raise ValueError("PLEASE SET THE MAR_snow_delay VARIABLE TO EITHER YES OR NO")
+
+        #to create -> list everything I need to do in order to replace the PDD model part, including evrything that depends on it, so that the model can run only on MAR input data
+        #cumu_melt
+
+    else:
+        raise ValueError("PLEASE SET THE melt_source VARIABLE TO EITHER MAR OR PDD")
+
 
     # --- MATLAB lines 333-343 ---------------------------------------------
     # creates an xyz file of E, N and melt for each day, before this, the melt was only a list/vector, but the routing algorithm needs spatial information
     melt_xyz[:, 0] = eastings
     melt_xyz[:, 1] = northings
-    melt_flat[:,i-1] = daily_melt # use i-1 to align different indexing between MATLAB and python (the latter using 0 based indexing)
-
     melt_xyz[:, 2] = daily_melt
 
     # converts xyz melt values into grid format
