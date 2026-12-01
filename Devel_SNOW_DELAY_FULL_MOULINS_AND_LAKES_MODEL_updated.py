@@ -73,7 +73,7 @@ import routeflats as _routeflats_module
 #                         reference (tests/matlab/make_matlab_references.m).
 #   ROUTEFLATS_SEED     : seed for the random flat routing (default 0, which
 #                         equals the previous behaviour of routeflats.py).
-if 'SAVE_FULL_WORKSPACE' not in globals(): SAVE_FULL_WORKSPACE = False
+if 'SAVE_FULL_WORKSPACE' not in globals(): SAVE_FULL_WORKSPACE = True
 if 'ROUTEFLATS_FIXED_ORDER' not in globals(): ROUTEFLATS_FIXED_ORDER = False
 if 'ROUTEFLATS_SEED' not in globals(): ROUTEFLATS_SEED = 0
 _routeflats_module.set_fixed_neighbour_order(ROUTEFLATS_FIXED_ORDER)
@@ -162,8 +162,8 @@ for loop in range(len(DEM)):   # replace nans in DEM with zeros
 # **************************************************************************
 # settings for the model
 
-#melt_source = "MAR"
-melt_source = "PDD"
+melt_source = "MAR"
+#melt_source = "PDD"
 
 # snow delay for the MAR melt input (only used if melt_source = "MAR")
 #MAR_snow_delay = "YES"
@@ -867,7 +867,7 @@ ws = {"drainage_xyz": drainage_xyz,
 
 
 # save to results folder
-with open("results/results_routing_model.pkl", "wb") as f:
+with open("results/results_routing_model_MAR.pkl", "wb") as f:
     pickle.dump(ws, f)
 
 # Optional: full workspace for comparison with the MATLAB .mat (output only).
